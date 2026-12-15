@@ -4,7 +4,19 @@ Open Mercato module (`mobile_sync`) for offline-first mobile apps: the phone kee
 
 - `POST /api/mobile_sync/push`: apply a batch of queued client operations (create / update / delete). Idempotent per `opId`, version-checked, with a per-record lock, so a retry never duplicates and two concurrent edits give one `applied` and one `conflict` instead of a silently lost change.
 - `GET /api/mobile_sync/pull?entityType=&since=&limit=`: records changed after an opaque cursor, including deletions (tombstones), with the ids the phone assigned.
-- Entity types are adapters. Built in: `customers.comment` (push + pull) and `customers.customer` (read only).
+- Entity types are adapters. Built in: `customers.comment` (push + pull), `customers.customer` (read only) and the **WMS** types of the Open Mercato `wms` module (below).
+
+### WMS entity types (used by the `wms_mobile` app)
+
+| Type | Direction | Notes |
+|---|---|---|
+| `wms.warehouse` `wms.zone` `wms.location` `wms.sku` `wms.lot` `wms.balance` `wms.reservation` `wms.movement` | pull only | reference data and stock levels |
+| `wms.putaway_task` | pull + push `update` | `payload.action`: `assign` `start` `complete` `cancel` |
+| `wms.receiving_line` | pull + push `update` | action `receive` with an absolute `targetReceivedQty` (safe retries) |
+| `wms.asn` | pull + push `update` | action `close` (skips the `baseVersion` check; idempotent) |
+| `wms.stock_op` | push `create` only | `kind`: `move` `adjust` `cycle_count` `receive`; `entityId` becomes the OM `referenceId` |
+
+These types are **commands**, not forms: every write goes through an Open Mercato command, and the client must not coalesce operations. Command errors are mapped to contract results (`409` state changes → `conflict` / `STATE_CONFLICT`, other `409` → `BUSINESS_RULE`, validation → `VALIDATION_ERROR`, unsupported operation → `UNSUPPORTED_OP`). The `wms.view` feature is required to pull and push; the OM commands enforce the finer ones (`wms.adjust_inventory`, `wms.receive_inventory`, `wms.manage_putaway`, ...). Full wire contract: [`docs/wms-sync-contract.md`](docs/wms-sync-contract.md). The `wms` module has to be enabled in the app.
 
 Status: **private proof of concept**, not published to npm yet. The repository already has the dedicated module layout of [`create-mercato-module`](https://github.com/open-mercato/create-mercato-module) (`package.json` with `mercatoModule`, source in `src/modules/mobile_sync`), so it can be published later with `npx create-mercato-module publish mobile_sync`. `"private": true` in `package.json` prevents an accidental `npm publish` until then.
 
@@ -28,7 +40,7 @@ Without the tool: copy `src/modules/mobile_sync` into the app's `src/modules/`, 
 |---|---|---|
 | `mobile_sync.sync` | superadmin, admin, employee | both routes |
 
-Each entity type additionally needs its adapter's OM features: `customers.comment` reads with `customers.activities.view` and writes with `customers.activities.manage`; `customers.customer` reads with `customers.people.view` and `customers.companies.view`. A missing write feature rejects that operation with `FORBIDDEN`; a missing read feature answers the pull with `403 FORBIDDEN`.
+Each entity type additionally needs its adapter's OM features: `customers.comment` reads with `customers.activities.view` and writes with `customers.activities.manage`; `customers.customer` reads with `customers.people.view` and `customers.companies.view`; every `wms.*` type needs `wms.view` (the commands check the rest). A missing write feature rejects that operation with `FORBIDDEN`; a missing read feature answers the pull with `403 FORBIDDEN`.
 
 ## Add an entity type
 
@@ -43,7 +55,7 @@ The core handles idempotency, id mapping, locking, version checks, cursors and d
 
 ## Tables
 
-`mobile_sync_operations` (opId registry), `mobile_sync_id_map` (client id ↔ OM id), `mobile_sync_tombstones` (deletions for pull). Migrations are in `src/modules/mobile_sync/migrations`.
+`mobile_sync_operations` (opId registry), `mobile_sync_id_map` (client id ↔ OM id), `mobile_sync_tombstones` (deletions for pull) and `mobile_sync_stock_ops` (`wms.stock_op` registry: one OM stock movement per client record). Migrations are in `src/modules/mobile_sync/migrations`.
 
 ## Live checks
 
@@ -52,6 +64,7 @@ The core handles idempotency, id mapping, locking, version checks, cursors and d
 ```bash
 node test/live/mobile-sync-push-check.mjs http://localhost:3000
 node test/live/mobile-sync-pull-check.mjs http://localhost:3000
+node test/live/mobile-sync-wms-check.mjs http://localhost:3000   # 72 assertions; seeds its own MSYNC warehouse
 ```
 
 ## Known limitations
@@ -59,5 +72,7 @@ node test/live/mobile-sync-pull-check.mjs http://localhost:3000
 - The opId record and the Open Mercato write are two transactions. Once the comment commands expose their transaction ([open-mercato/open-mercato#12200](https://github.com/open-mercato/open-mercato/pull/12200)), the record can be written through `beforeTransactionalWrite` in the same one.
 - Adapter reads use SQL without field decryption; tenant data encryption must be off for these entities.
 - Deletions made before the module was installed have no tombstones.
+- The WMS command adapters write their result in a separate transaction from the OM command; retries are protected by the `opId` registry and by the commands' own idempotency keys.
+- `wms.movement` is pulled in full (no time window yet).
 
-Wire contract and design notes: `docs/sync-contract.md` and `docs/research-open-mercato.md` in the PoC repository (`M-P-IT-SOLUTIONS/open-mercato-poc-mobile`).
+Wire contract and design notes: `docs/wms-sync-contract.md` (here), `docs/sync-contract.md` and `docs/research-open-mercato.md` in the PoC repository (`M-P-IT-SOLUTIONS/open-mercato-poc-mobile`).

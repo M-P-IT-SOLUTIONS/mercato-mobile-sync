@@ -22,7 +22,29 @@ export type AdapterContext = {
   commandBus: CommandBus
   commandCtx: CommandRuntimeContext
   scope: SyncScope
+  /** opId of the push operation being processed (usable as an idempotency key). */
+  opId?: string
+  /** clientTimestamp of the operation (ISO string) as sent by the client, when present. */
+  clientTimestamp?: string
+  /** Client-side record id of the operation (`entityId` in the envelope). */
+  entityId?: string
 }
+
+/**
+ * Thrown by adapters for a deterministic, client-correctable problem. The core turns
+ * it into a `rejected` result with this code (e.g. `VALIDATION_ERROR`, `UNSUPPORTED_OP`).
+ */
+export class AdapterRejection extends Error {
+  constructor(
+    public code: string,
+    message: string,
+    public details?: Record<string, unknown>,
+  ) {
+    super(message)
+  }
+}
+
+export type SyncOpType = 'create' | 'update' | 'delete'
 
 /**
  * One adapter per entityType. The sync core (idempotency, id mapping, locking,
@@ -35,6 +57,14 @@ export interface MobileSyncAdapter {
   readOnly: boolean
   /** OM features the caller needs on top of `mobile_sync.sync` to pull (read) or push (write) this type. */
   features: { read: string[]; write: string[] }
+  /** Operations accepted by push. Default: all three. Others are `rejected` UNSUPPORTED_OP. */
+  supportedOps?: SyncOpType[]
+  /**
+   * Whether `baseVersion` is compared with the current version for this operation
+   * (default true). Command-style actions that are idempotent and validate the
+   * state themselves (e.g. `wms.asn` close) may opt out.
+   */
+  requiresVersionCheck?(opType: SyncOpType, payload: Record<string, unknown>): boolean
   /** Current server state, or null when the record does not exist (or is deleted). */
   load(ctx: AdapterContext, serverId: string): Promise<WireRecord | null>
   /** Runs the OM create command, returns the server id assigned by OM. */

@@ -5,7 +5,7 @@ import type { CommandBus, CommandRuntimeContext } from '@open-mercato/shared/lib
 import { isCrudHttpError } from '@open-mercato/shared/lib/crud/errors'
 import { getMobileSyncAdapter } from './registry'
 import type { AdapterContext, SyncScope, WireRecord } from './types'
-import { toIsoVersion } from './types'
+import { AdapterRejection, toIsoVersion } from './types'
 import { recordTombstone } from './tombstones'
 
 export const pushOperationSchema = z.object({
@@ -56,12 +56,17 @@ function rejected(op: PushOperation, code: string, message: string, details?: Re
   return { opId: op.opId, status: 'rejected', entityId: op.entityId, error: { code, message, ...(details ? { details } : {}) } }
 }
 
-function conflict(op: PushOperation, serverRecord: WireRecord | null, clientId: string): PushResult {
+function conflict(
+  op: PushOperation,
+  serverRecord: WireRecord | null,
+  clientId: string,
+  error?: { code: string; message: string },
+): PushResult {
   return {
     opId: op.opId,
     status: 'conflict',
     entityId: op.entityId,
-    error: { code: 'VERSION_CONFLICT', message: serverRecord ? 'Version mismatch' : 'Record does not exist' },
+    error: error ?? { code: 'VERSION_CONFLICT', message: serverRecord ? 'Version mismatch' : 'Record does not exist' },
     serverVersion: serverRecord?.version ?? null,
     serverRecord: serverRecord ? { ...serverRecord, id: clientId } : null,
   }
@@ -71,8 +76,24 @@ async function lock(em: EntityManager, key: string) {
   await em.execute('select pg_advisory_xact_lock(hashtextextended(?::text, 0))', [key])
 }
 
-/** Errors thrown by OM commands, translated to contract results. Unknown errors propagate (HTTP 500). */
-function mapCommandError(op: PushOperation, error: unknown, clientId: string): PushResult | null {
+/** 409 codes that mean "the server state moved on" (contract §4): the user decides with the fresh record. */
+const STATE_CONFLICT_CODES = new Set([
+  'invalid_putaway_state',
+  'invalid_receipt_state',
+  'putaway_complete_quantity_conflict',
+])
+
+/**
+ * Errors thrown by OM commands / adapters, translated to contract results (contract §4).
+ * Unknown errors propagate (HTTP 500).
+ */
+async function mapCommandError(
+  op: PushOperation,
+  error: unknown,
+  clientId: string,
+  loadCurrent: () => Promise<WireRecord | null>,
+): Promise<PushResult | null> {
+  if (error instanceof AdapterRejection) return rejected(op, error.code, error.message, error.details)
   if (error instanceof ZodError) {
     const issue = error.issues[0]
     return rejected(op, 'VALIDATION_ERROR', issue?.message ?? 'Invalid input', {
@@ -81,11 +102,18 @@ function mapCommandError(op: PushOperation, error: unknown, clientId: string): P
     })
   }
   if (isCrudHttpError(error)) {
+    const omCode = typeof error.body?.error === 'string' ? error.body.error : null
     if (error.status === 400 || error.status === 422) {
       return rejected(op, 'VALIDATION_ERROR', String(error.body?.error ?? 'Invalid input'), { body: error.body })
     }
     if (error.status === 403) return rejected(op, 'FORBIDDEN', String(error.body?.error ?? 'Forbidden'))
     if (error.status === 404) return conflict(op, null, clientId)
+    if (error.status === 409) {
+      if (omCode && STATE_CONFLICT_CODES.has(omCode)) {
+        return conflict(op, await loadCurrent(), clientId, { code: 'STATE_CONFLICT', message: omCode })
+      }
+      return rejected(op, 'BUSINESS_RULE', omCode ?? 'Conflict', { body: error.body })
+    }
   }
   return null
 }
@@ -105,6 +133,9 @@ export async function processOperation(services: Services, op: PushOperation): P
   const adapter = getMobileSyncAdapter(op.entityType)
   if (!adapter) return rejected(op, 'UNKNOWN_ENTITY_TYPE', `Unknown entityType ${op.entityType}`)
   if (adapter.readOnly) return rejected(op, 'READ_ONLY_ENTITY', `${op.entityType} is read-only`)
+  if (adapter.supportedOps && !adapter.supportedOps.includes(op.opType)) {
+    return rejected(op, 'UNSUPPORTED_OP', `${op.opType} is not supported for ${op.entityType}`)
+  }
   if (!(await services.authorize(adapter.features.write))) {
     return rejected(op, 'FORBIDDEN', `Missing permission to write ${op.entityType}`)
   }
@@ -127,7 +158,15 @@ export async function processOperation(services: Services, op: PushOperation): P
       return { ...previous[0].result, replayed: true }
     }
 
-    const ctx: AdapterContext = { em, commandBus: services.commandBus, commandCtx: services.commandCtx, scope }
+    const ctx: AdapterContext = {
+      em,
+      commandBus: services.commandBus,
+      commandCtx: services.commandCtx,
+      scope,
+      opId: op.opId,
+      clientTimestamp: op.clientTimestamp,
+      entityId: op.entityId,
+    }
     const mapped = (await em.execute(
       'select server_id from mobile_sync_id_map where tenant_id = ? and entity_type = ? and client_id = ?',
       [scope.tenantId, op.entityType, op.entityId],
@@ -136,6 +175,7 @@ export async function processOperation(services: Services, op: PushOperation): P
     const serverId = mapped[0]?.server_id ?? op.entityId
     const current = await adapter.load(ctx, serverId)
     const base = toIsoVersion(op.baseVersion)
+    const checkVersion = adapter.requiresVersionCheck ? adapter.requiresVersionCheck(op.opType, op.payload) : true
 
     let result: PushResult
     try {
@@ -155,7 +195,7 @@ export async function processOperation(services: Services, op: PushOperation): P
           result = applied(op, record)
         }
       } else if (op.opType === 'update') {
-        if (!current || current.version !== base) {
+        if (!current || (checkVersion && current.version !== base)) {
           result = conflict(op, current, op.entityId)
         } else {
           await adapter.update(ctx, serverId, op.payload)
@@ -164,7 +204,7 @@ export async function processOperation(services: Services, op: PushOperation): P
       } else {
         if (!current) {
           result = { opId: op.opId, status: 'applied', entityId: op.entityId }
-        } else if (current.version !== base) {
+        } else if (checkVersion && current.version !== base) {
           result = conflict(op, current, op.entityId)
         } else {
           await adapter.delete(ctx, serverId)
@@ -174,7 +214,7 @@ export async function processOperation(services: Services, op: PushOperation): P
         }
       }
     } catch (error) {
-      const mappedError = mapCommandError(op, error, op.entityId)
+      const mappedError = await mapCommandError(op, error, op.entityId, () => adapter.load(ctx, serverId))
       if (!mappedError) throw error
       result = mappedError
     }

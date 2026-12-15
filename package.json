@@ -1,8 +1,8 @@
 {
   "name": "@mpitsol/mercato-mobile-sync",
-  "version": "0.1.0",
+  "version": "0.2.0",
   "private": true,
-  "description": "Offline-first sync for mobile apps: idempotent push, incremental pull, conflicts.",
+  "description": "Offline-first sync for mobile apps: idempotent push, incremental pull, conflicts. Includes WMS adapters.",
   "keywords": ["open-mercato", "open-mercato-module", "mobile", "offline", "sync"],
   "license": "UNLICENSED",
   "type": "module",
