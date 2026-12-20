@@ -7,7 +7,7 @@ import type {
   SyncOpType,
   WireRecord,
 } from '../../types'
-import { toIsoVersion } from '../../types'
+import { AdapterRejection, toIsoVersion } from '../../types'
 
 export const WMS_VIEW = ['wms.view']
 
@@ -112,6 +112,13 @@ export function stripServerFields(payload: Record<string, unknown>, ...extra: st
 
 export function isOneOf<T extends string>(value: unknown, allowed: readonly T[]): value is T {
   return typeof value === 'string' && (allowed as readonly string[]).includes(value)
+}
+
+/** Rejects (FORBIDDEN) unless the caller holds all `features`; `what` names the action for the message. */
+export async function requireFeatures(ctx: AdapterContext, features: string[], what: string): Promise<void> {
+  if (!(await ctx.authorize(features))) {
+    throw new AdapterRejection('FORBIDDEN', `Missing permission for ${what} (${features.join(', ')})`)
+  }
 }
 
 export const ALL_OPS: SyncOpType[] = ['create', 'update', 'delete']

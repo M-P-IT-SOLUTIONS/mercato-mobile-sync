@@ -163,6 +163,7 @@ export async function processOperation(services: Services, op: PushOperation): P
       commandBus: services.commandBus,
       commandCtx: services.commandCtx,
       scope,
+      authorize: services.authorize,
       opId: op.opId,
       clientTimestamp: op.clientTimestamp,
       entityId: op.entityId,

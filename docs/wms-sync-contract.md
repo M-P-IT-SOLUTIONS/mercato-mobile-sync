@@ -10,7 +10,20 @@ Rozszerzenie `sync-contract.md` (repozytorium `M-P-IT-SOLUTIONS/open-mercato-poc
 - Każdy rekord ma `id`, `version` (= `updated_at` w ISO-8601 UTC), `updatedAt`, `deletedAt` (patrz `sync-contract.md` §1, §4).
 - `performedBy` / `assignedTo` (gdy brak w payloadzie) / `authorUserId` pochodzą z tokenu. Klient ich nie wysyła, a serwer je ignoruje w payloadzie (wyjątek: `assignedTo` w akcji `assign`).
 - `tenantId` i `organizationId` wyłącznie z tokenu.
-- Uprawnienia: trasy `/pull` i `/push` wymagają uwierzytelnienia i funkcji `mobile_sync.sync` (domyślnie superadmin, admin, employee). Dodatkowo każdy adapter deklaruje `features: { read, write }`: dla WMS to `wms.view` (odczyt: brak daje `403` z `error.code = FORBIDDEN`; zapis: brak daje `rejected` z `FORBIDDEN`). Resztę (np. `wms.adjust_inventory`, `wms.receive_inventory`, `wms.manage_putaway`) egzekwują komendy OM, więc brak uprawnienia do konkretnej akcji też daje `rejected` z `FORBIDDEN` (sprawdzone na koncie demo `employee@acme.com`: `wms.view` ma, `wms.adjust_inventory` nie). Klient powinien traktować `FORBIDDEN` jako błąd trwały (operacja `failed`, bez automatycznego ponawiania).
+- Uprawnienia: trasy `/pull` i `/push` wymagają uwierzytelnienia i funkcji `mobile_sync.sync` (domyślnie superadmin, admin, employee oraz role WMS `operator` i `supervisor`). Każdy adapter deklaruje `features: { read, write }`; dla WMS to `wms.view`. **Uprawnienia akcji sprawdza sam adapter** (`ctx.authorize`), bo w OM 0.10 funkcje egzekwują tylko trasy HTTP, a nie komendy, które wywołujemy z `mobile_sync`. Brak uprawnienia daje `rejected` z `FORBIDDEN` (trwały błąd: klient oznacza operację jako `failed`, bez ponawiania):
+
+| Akcja | Wymagane |
+|---|---|
+| pull dowolnego `wms.*` | `wms.view` (brak: `403 FORBIDDEN`) |
+| `wms.putaway_task` `assign`, `cancel` | `wms.manage_putaway` (kierownik) |
+| `wms.putaway_task` `start` | `wms.manage_putaway` albo (`wms.adjust_inventory` **i** zadanie przypisane do wywołującego) |
+| `wms.putaway_task` `complete` | `wms.adjust_inventory`; komenda OM dodatkowo wpuszcza operatora tylko do zadań przypisanych jemu (kierownik: do każdego) |
+| `wms.receiving_line` `receive` | `wms.receive_inventory` |
+| `wms.asn` `close` | `wms.manage_asn` |
+| `wms.stock_op` `move` / `adjust` | `wms.adjust_inventory` |
+| `wms.stock_op` `cycle_count` | `wms.cycle_count` |
+| `wms.stock_op` `receive` | `wms.receive_inventory` |
+
 - Operacje niewspierane dla typu (np. `create` zadania odkładania, `update` albo `delete` na `wms.stock_op`) dają `rejected` z `UNSUPPORTED_OP`. Odpowiedź na push do typu tylko do odczytu to `READ_ONLY_ENTITY` (jak dotychczas).
 
 ## 2. Typy tylko do pobierania (pull-only, `readOnly: true`)
@@ -38,12 +51,12 @@ Encje WMS to w większości **stany operacyjne zmieniane komendami**, a nie form
 
 ### 3.1 `wms.putaway_task` (pull + push)
 
-Pola biznesowe (pull): `warehouseId`, `sourceLocationId`, `targetLocationId`, `catalogVariantId`, `lotId`, `serialNumber`, `quantity`, `status` (`open` `in_progress` `done` `cancelled`), `assignedTo`, `priority`.
+Pola biznesowe (pull): `warehouseId`, `sourceLocationId`, `targetLocationId`, `catalogVariantId`, `lotId`, `serialNumber`, `quantity`, `status` (`open` `in_progress` `done` `cancelled`), `assignedTo`, `priority`, `createdAt`, oraz **wynik wykonania**: `resultMovementId` (id ruchu `putaway` zaksięgowanego przez `complete`, inaczej `null`) i `completedAt` (czas tego ruchu). Pola wyniku wypełniają się po `complete` i po synchronizacji trafiają do telefonu i do panelu.
 
 | `action` | Parametry payloadu | Komenda OM | Wymagane uprawnienie |
 |---|---|---|---|
-| `assign` | `assignedTo?` (brak = zalogowany użytkownik) | `wms.putaway-tasks.assign` | `wms.manage_putaway` |
-| `start` | — | `wms.putaway-tasks.start` | `wms.manage_putaway` |
+| `assign` | `assignedTo?` (brak = zalogowany użytkownik) | `wms.putaway-tasks.assign` | `wms.manage_putaway` (operator: `FORBIDDEN`) |
+| `start` | — | `wms.putaway-tasks.start` | `wms.manage_putaway` albo przypisany operator z `wms.adjust_inventory` |
 | `complete` | `confirmedQuantity`, `targetLocationId`, `lotId?`, `reason?`, `performedAt?` | `wms.putaway-tasks.complete` | `wms.adjust_inventory` |
 | `cancel` | — | `wms.putaway-tasks.cancel` | `wms.manage_putaway` |
 

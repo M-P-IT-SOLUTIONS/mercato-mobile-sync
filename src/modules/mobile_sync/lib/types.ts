@@ -22,6 +22,12 @@ export type AdapterContext = {
   commandBus: CommandBus
   commandCtx: CommandRuntimeContext
   scope: SyncScope
+  /**
+   * True when the caller holds all the given OM features. Adapters use it for per-action
+   * permissions: OM 0.10 enforces features only on its HTTP routes, not inside commands,
+   * so a command run from here would otherwise skip them.
+   */
+  authorize: (features: string[]) => Promise<boolean>
   /** opId of the push operation being processed (usable as an idempotency key). */
   opId?: string
   /** clientTimestamp of the operation (ISO string) as sent by the client, when present. */

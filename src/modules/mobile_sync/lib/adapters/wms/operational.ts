@@ -1,6 +1,16 @@
 import type { AdapterContext, MobileSyncAdapter } from '../../types'
 import { AdapterRejection } from '../../types'
-import { clientTime, iso, num, numOr0, readOnlyWmsAdapter, runCommand, stripServerFields, WMS_VIEW } from './shared'
+import {
+  clientTime,
+  iso,
+  num,
+  numOr0,
+  readOnlyWmsAdapter,
+  requireFeatures,
+  runCommand,
+  stripServerFields,
+  WMS_VIEW,
+} from './shared'
 
 /**
  * Operational WMS entities with command-style push (contract §3.1–§3.3):
@@ -34,7 +44,10 @@ const putawayBase = readOnlyWmsAdapter<Row>({
   entityType: 'wms.putaway_task',
   from: 'wms_putaway_tasks r',
   select:
-    'r.warehouse_id, r.source_location_id, r.target_location_id, r.catalog_variant_id, r.lot_id, r.serial_number, r.quantity, r.status, r.assigned_to, r.priority',
+    'r.warehouse_id, r.source_location_id, r.target_location_id, r.catalog_variant_id, r.lot_id, r.serial_number, r.quantity, r.status, r.assigned_to, r.priority, r.created_at, ' +
+    // Result of the task: the stock movement booked by `complete` (movement metadata carries the task id).
+    "(select m.id from wms_inventory_movements m where m.metadata->>'putawayTaskId' = r.id::text and m.deleted_at is null order by m.performed_at desc limit 1) as result_movement_id, " +
+    "(select m.performed_at from wms_inventory_movements m where m.metadata->>'putawayTaskId' = r.id::text and m.deleted_at is null order by m.performed_at desc limit 1) as completed_at",
   toFields: (r) => ({
     warehouseId: r.warehouse_id,
     sourceLocationId: r.source_location_id,
@@ -46,8 +59,30 @@ const putawayBase = readOnlyWmsAdapter<Row>({
     status: r.status,
     assignedTo: r.assigned_to ?? null,
     priority: numOr0(r.priority),
+    createdAt: iso(r.created_at),
+    resultMovementId: r.result_movement_id ?? null,
+    completedAt: iso(r.completed_at),
   }),
 })
+
+/**
+ * `start` is open to the assigned operator: the route behind it requires `wms.manage_putaway`
+ * (a supervisor feature), which would stop the floor from starting its own work. A supervisor
+ * may start any task; anyone else only a task assigned to them, and they need the same floor
+ * feature as for completing (`wms.adjust_inventory`).
+ */
+async function authorizeStart(ctx: AdapterContext, taskId: string): Promise<void> {
+  if (await ctx.authorize(['wms.manage_putaway'])) return
+  await requireFeatures(ctx, ['wms.adjust_inventory'], 'starting putaway tasks')
+  const rows = (await ctx.em.execute(
+    'select assigned_to from wms_putaway_tasks where id = ? and tenant_id = ? and organization_id = ? and deleted_at is null',
+    [taskId, ctx.scope.tenantId, ctx.scope.organizationId],
+  )) as Array<{ assigned_to: string | null }>
+  if (!rows[0]) throw new AdapterRejection('VALIDATION_ERROR', 'Putaway task not found')
+  if (rows[0].assigned_to !== ctx.scope.userId) {
+    throw new AdapterRejection('FORBIDDEN', 'Only the assigned operator can start this task')
+  }
+}
 
 export const putawayTaskAdapter: MobileSyncAdapter = {
   ...putawayBase,
@@ -60,15 +95,21 @@ export const putawayTaskAdapter: MobileSyncAdapter = {
     const p = stripServerFields(payload)
     switch (p.action) {
       case 'assign':
+        // Handing work out is a supervisor action (same as POST /api/wms/putaway-tasks/:id/assign).
+        await requireFeatures(ctx, ['wms.manage_putaway'], 'assigning putaway tasks')
         await runCommand(ctx, 'wms.putaway-tasks.assign', scoped(ctx, { id: serverId, assignedTo: p.assignedTo ?? ctx.scope.userId }))
         return
       case 'start':
+        await authorizeStart(ctx, serverId)
         await runCommand(ctx, 'wms.putaway-tasks.start', scoped(ctx, { id: serverId }))
         return
       case 'cancel':
+        await requireFeatures(ctx, ['wms.manage_putaway'], 'cancelling putaway tasks')
         await runCommand(ctx, 'wms.putaway-tasks.cancel', scoped(ctx, { id: serverId }))
         return
       case 'complete':
+        // The command additionally lets an operator complete only the tasks assigned to them.
+        await requireFeatures(ctx, ['wms.adjust_inventory'], 'completing putaway tasks')
         await runCommand(
           ctx,
           'wms.putaway-tasks.complete',
@@ -122,6 +163,7 @@ export const receivingLineAdapter: MobileSyncAdapter = {
   async update(ctx, serverId, payload) {
     const p = stripServerFields(payload)
     if (p.action !== 'receive') return unknownAction('wms.receiving_line', p.action)
+    await requireFeatures(ctx, ['wms.receive_inventory'], 'receiving')
     const rows = (await ctx.em.execute(
       'select asn_id from wms_receiving_lines where id = ? and tenant_id = ? and organization_id = ? and deleted_at is null',
       [serverId, ctx.scope.tenantId, ctx.scope.organizationId],
@@ -182,6 +224,7 @@ export const asnAdapter: MobileSyncAdapter = {
   async update(ctx, serverId, payload) {
     const p = stripServerFields(payload)
     if (p.action !== 'close') return unknownAction('wms.asn', p.action)
+    await requireFeatures(ctx, ['wms.manage_asn'], 'closing ASNs')
     await runCommand(ctx, 'wms.asns.close', scoped(ctx, defined({ id: serverId, closeWhenShort: p.closeWhenShort })))
   },
 }

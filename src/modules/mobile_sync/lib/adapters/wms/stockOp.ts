@@ -1,6 +1,6 @@
 import type { AdapterContext, MobileSyncAdapter, PullChange, WireRecord } from '../../types'
 import { AdapterRejection, toIsoVersion } from '../../types'
-import { clientTime, numOr0, runCommand, stripServerFields, WMS_VIEW } from './shared'
+import { requireFeatures, clientTime, numOr0, runCommand, stripServerFields, WMS_VIEW } from './shared'
 
 /**
  * wms.stock_op: one-off stock operations created on the phone (contract §3.4).
@@ -42,6 +42,15 @@ async function execute(ctx: AdapterContext, entityId: string, p: Record<string, 
     performedBy: ctx.scope.userId,
     performedAt: clientTime(ctx, p.performedAt),
   }
+  // OM 0.10 checks features only on its HTTP routes; the commands used below do not.
+  const required: Record<string, string> = {
+    move: 'wms.adjust_inventory',
+    adjust: 'wms.adjust_inventory',
+    cycle_count: 'wms.cycle_count',
+    receive: 'wms.receive_inventory',
+  }
+  const feature = typeof p.kind === 'string' ? required[p.kind] : undefined
+  if (feature) await requireFeatures(ctx, [feature], `stock operation ${String(p.kind)}`)
   switch (p.kind) {
     case 'move': {
       const r = await runCommand<{ movementId: string }>(

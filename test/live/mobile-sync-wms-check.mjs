@@ -1,6 +1,7 @@
 // Live checks of the WMS adapters of mobile_sync (docs/wms-sync-contract.md).
 // Usage: node scripts/mobile-sync-wms-check.mjs [http://localhost:3000]
-// Needs: OM with the `wms` and `mobile_sync` modules, demo accounts admin@acme.com / employee@acme.com.
+// Needs: OM with the `wms` and `mobile_sync` modules, demo accounts admin@acme.com / employee@acme.com and the
+// WMS role accounts supervisor@acme.com / operator@acme.com (password `Demo-Wms-2026!`; create them with seed-putaway-demo.mjs).
 // Self-contained and repeatable: seeds its own warehouse/locations (codes MSYNC-*) through the standard
 // OM WMS API and uses fresh UUIDs for every operation.
 import { randomUUID } from 'node:crypto'
@@ -51,6 +52,9 @@ async function login(email, password = 'secret') {
 const admin = await login('admin@acme.com')
 if (!admin) throw new Error('admin login failed (is OM running on ' + BASE + '?)')
 const employee = await login('employee@acme.com')
+const supervisor = await login('supervisor@acme.com', 'Demo-Wms-2026!')
+const operator = await login('operator@acme.com', 'Demo-Wms-2026!')
+const userIdOf = (token) => JSON.parse(Buffer.from(token.split('.')[1], 'base64url').toString()).sub
 
 const push = (token, ...operations) => call('POST', '/api/mobile_sync/push', { token, json: { operations } })
 const pull = (token, entityType, params = {}) => {
@@ -285,11 +289,68 @@ section('7. Permissions')
 if (employee) {
   const e1 = await pull(employee, 'wms.warehouse')
   const e2 = await one(employee, op('create', 'wms.stock_op', randomUUID(), { kind: 'adjust', ...base, locationId: loc['MSYNC-A1'], delta: 1, reason: 'employee' }))
-  console.log(`  (employee: pull wms.warehouse -> ${e1.status}; stock_op adjust -> ${e2?.status}/${e2?.error?.code})`)
-  const e1ok = e1.status === 403 ? e1.data?.error?.code === 'FORBIDDEN' : e1.status === 200
-  check('employee pull is either allowed (200) or 403 FORBIDDEN, never an error', e1ok, e1)
-  check('employee stock_op is applied or rejected FORBIDDEN, never an error', e2?.status === 'applied' || (e2?.status === 'rejected' && e2.error?.code === 'FORBIDDEN'), e2)
+  check('employee (wms.view only) can pull', e1.status === 200, e1.status)
+  check('employee stock_op adjust -> rejected FORBIDDEN (no wms.adjust_inventory)', e2?.status === 'rejected' && e2.error?.code === 'FORBIDDEN', e2)
 }
+
+// ------------------------------------------------- operator / supervisor --
+section('8. Putaway for real roles: supervisor assigns, operator starts and completes')
+check('supervisor@acme.com and operator@acme.com can log in', !!supervisor && !!operator, { supervisor: !!supervisor, operator: !!operator })
+if (supervisor && operator) {
+  const operatorId = userIdOf(operator)
+  const t2 = await call('POST', '/api/wms/putaway-tasks/create-from-balance', {
+    token: admin,
+    json: { warehouseId: whId, sourceLocationId: loc['MSYNC-A1'], targetLocationId: loc['MSYNC-B1'], catalogVariantId: variantId, quantity: 2 },
+  })
+  const t2Id = t2.data?.taskId ?? t2.data?.id ?? t2.data?.result?.taskId
+  check('task created for the operator scenario', t2.status < 300 && !!t2Id, t2)
+  const find = async (token, id) => (await pullAll(token, 'wms.putaway_task')).items.find((t) => t.id === id)
+  let t = await find(operator, t2Id)
+  check('operator pulls the task: open, unassigned, no result yet', t?.status === 'open' && t.assignedTo === null && t.resultMovementId === null && typeof t.createdAt === 'string', t)
+
+  const selfAssign = await one(operator, op('update', 'wms.putaway_task', t2Id, { action: 'assign' }, t.version))
+  check('operator cannot assign (to themselves) -> rejected FORBIDDEN', selfAssign?.status === 'rejected' && selfAssign.error?.code === 'FORBIDDEN', selfAssign)
+  const startUnassigned = await one(operator, op('update', 'wms.putaway_task', t2Id, { action: 'start' }, t.version))
+  check('operator cannot start a task that is not assigned to them -> rejected FORBIDDEN', startUnassigned?.status === 'rejected' && startUnassigned.error?.code === 'FORBIDDEN', startUnassigned)
+
+  const asg = await one(supervisor, op('update', 'wms.putaway_task', t2Id, { action: 'assign', assignedTo: operatorId }, t.version))
+  check('supervisor assigns the task to the operator', asg?.status === 'applied' && asg.record?.assignedTo === operatorId, asg)
+  if (employee) {
+    const empStart = await one(employee, op('update', 'wms.putaway_task', t2Id, { action: 'start' }, asg.newVersion))
+    check('a user without wms.adjust_inventory cannot start -> rejected FORBIDDEN', empStart?.status === 'rejected' && empStart.error?.code === 'FORBIDDEN', empStart)
+  }
+  const st = await one(operator, op('update', 'wms.putaway_task', t2Id, { action: 'start' }, asg.newVersion))
+  check('assigned operator starts the task (no wms.manage_putaway needed)', st?.status === 'applied' && st.record?.status === 'in_progress', st)
+  const opCancel = await one(operator, op('update', 'wms.putaway_task', t2Id, { action: 'cancel' }, st.newVersion))
+  check('operator cannot cancel -> rejected FORBIDDEN', opCancel?.status === 'rejected' && opCancel.error?.code === 'FORBIDDEN', opCancel)
+
+  const b2Before = sum(await bal('MSYNC-B1'))
+  const completeOp = op('update', 'wms.putaway_task', t2Id, { action: 'complete', confirmedQuantity: 2, targetLocationId: loc['MSYNC-B1'] }, st.newVersion)
+  const done = await one(operator, completeOp)
+  check('operator completes: done, target set, result movement + time present', done?.status === 'applied' && done.record?.status === 'done' && done.record.targetLocationId === loc['MSYNC-B1'] && !!done.record.resultMovementId && !!done.record.completedAt, done)
+  const b2After = sum(await bal('MSYNC-B1'))
+  check('target location stock grew by exactly the confirmed quantity', Math.abs(b2After - (b2Before + 2)) < 1e-6, { b2Before, b2After })
+  const again = await one(operator, completeOp)
+  check('same opId again -> replayed:true', again?.status === 'applied' && again.replayed === true, again)
+  const again2 = await one(operator, op('update', 'wms.putaway_task', t2Id, { action: 'complete', confirmedQuantity: 2, targetLocationId: loc['MSYNC-B1'] }, done.newVersion))
+  const b2Twice = sum(await bal('MSYNC-B1'))
+  check('second confirmation with a new opId does not move stock again', Math.abs(b2Twice - b2After) < 1e-6 && (again2?.status === 'applied' || again2?.status === 'conflict'), { again2: again2?.status, b2After, b2Twice })
+  const moves = (await pullAll(operator, 'wms.movement')).items.filter((m) => m.id === done.record.resultMovementId)
+  check('result movement is pulled: type putaway, quantity 2, from A1 to B1', moves.length === 1 && moves[0].type === 'putaway' && moves[0].quantity === 2 && moves[0].locationToId === loc['MSYNC-B1'], moves)
+
+  // The supervisor can cancel; the operator's own stock operations follow wms.adjust_inventory.
+  const t3 = await call('POST', '/api/wms/putaway-tasks/create-from-balance', {
+    token: admin,
+    json: { warehouseId: whId, sourceLocationId: loc['MSYNC-A1'], targetLocationId: loc['MSYNC-B1'], catalogVariantId: variantId, quantity: 1 },
+  })
+  const t3Id = t3.data?.taskId ?? t3.data?.id ?? t3.data?.result?.taskId
+  const t3p = await find(supervisor, t3Id)
+  const supCancel = await one(supervisor, op('update', 'wms.putaway_task', t3Id, { action: 'cancel' }, t3p?.version))
+  check('supervisor cancels a task', supCancel?.status === 'applied' && supCancel.record?.status === 'cancelled', supCancel)
+  const opAdjust = await one(operator, op('create', 'wms.stock_op', randomUUID(), { kind: 'adjust', ...base, locationId: loc['MSYNC-A1'], delta: 1, reason: 'operator' }))
+  check('operator stock_op adjust is applied (wms.adjust_inventory)', opAdjust?.status === 'applied', opAdjust)
+}
+
 const noAuth = await call('GET', '/api/mobile_sync/pull?entityType=wms.warehouse')
 check('no token -> 401', noAuth.status === 401, noAuth.status)
 const noAuthPush = await call('POST', '/api/mobile_sync/push', { json: { operations: [] } })
