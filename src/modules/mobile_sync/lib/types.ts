@@ -63,6 +63,11 @@ export interface MobileSyncAdapter {
   readOnly: boolean
   /** OM features the caller needs on top of `mobile_sync.sync` to pull (read) or push (write) this type. */
   features: { read: string[]; write: string[] }
+  /**
+   * Other feature sets that also allow pulling: the caller may read when it holds all of `features.read` OR all
+   * features of any one set here (e.g. `wms.task`: `wms_ops.execute` for operators, `wms_ops.view` for managers).
+   */
+  readAlternatives?: string[][]
   /** Operations accepted by push. Default: all three. Others are `rejected` UNSUPPORTED_OP. */
   supportedOps?: SyncOpType[]
   /**
@@ -85,7 +90,12 @@ export interface MobileSyncAdapter {
   pullChanges(ctx: PullContext, after: PullPosition | null, limit: number): Promise<PullChange[]>
 }
 
-export type PullContext = { em: EntityManager; scope: SyncScope }
+export type PullContext = {
+  em: EntityManager
+  scope: SyncScope
+  /** Same per-request feature check as in push (cached); lets an adapter narrow what a user may pull (e.g. `wms.task`: operators get own tasks only). */
+  authorize?: (features: string[]) => Promise<boolean>
+}
 export type PullPosition = { ts: string; id: string }
 export type PullChange = PullPosition & { record: WireRecord }
 

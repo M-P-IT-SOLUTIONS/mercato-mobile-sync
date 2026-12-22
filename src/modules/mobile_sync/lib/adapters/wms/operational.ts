@@ -1,5 +1,6 @@
 import type { AdapterContext, MobileSyncAdapter } from '../../types'
 import { AdapterRejection } from '../../types'
+import { warehouseTaskAdapter } from './tasks'
 import {
   clientTime,
   iso,
@@ -229,7 +230,7 @@ export const asnAdapter: MobileSyncAdapter = {
   },
 }
 
-export const wmsOperationalAdapters: MobileSyncAdapter[] = [putawayTaskAdapter, receivingLineAdapter, asnAdapter]
+export const wmsOperationalAdapters: MobileSyncAdapter[] = [putawayTaskAdapter, receivingLineAdapter, asnAdapter, warehouseTaskAdapter]
 
 // keep helpers referenced for tree-shaking-free builds
 void num

@@ -43,9 +43,14 @@ export async function GET(req: Request) {
   if (!organizationId) return requestError(400, 'ORGANIZATION_REQUIRED', 'Organization scope required')
 
   const adapter = getMobileSyncAdapter(parsed.data.entityType)
+  const authorize = makeAuthorizer(container, String(auth.sub), { tenantId: auth.tenantId, organizationId })
   if (adapter) {
-    const authorize = makeAuthorizer(container, String(auth.sub), { tenantId: auth.tenantId, organizationId })
-    if (!(await authorize(adapter.features.read))) {
+    let allowed = await authorize(adapter.features.read)
+    for (const alternative of adapter.readAlternatives ?? []) {
+      if (allowed) break
+      allowed = await authorize(alternative)
+    }
+    if (!allowed) {
       return requestError(403, 'FORBIDDEN', `Missing permission to read ${adapter.entityType}`)
     }
   }
@@ -58,6 +63,7 @@ export async function GET(req: Request) {
       parsed.data.entityType,
       parsed.data.since ?? null,
       parsed.data.limit,
+      authorize,
     )
     return Response.json(result)
   } catch (error) {

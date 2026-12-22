@@ -81,6 +81,9 @@ const STATE_CONFLICT_CODES = new Set([
   'invalid_putaway_state',
   'invalid_receipt_state',
   'putaway_complete_quantity_conflict',
+  // wms_ops universal tasks (docs/wms-tasks-contract.md §9)
+  'invalid_task_state',
+  'task_not_assigned_to_you',
 ])
 
 /**

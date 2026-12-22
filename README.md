@@ -14,6 +14,7 @@ Open Mercato module (`mobile_sync`) for offline-first mobile apps: the phone kee
 | `wms.putaway_task` | pull + push `update` | `payload.action`: `assign` `start` `complete` `cancel` |
 | `wms.receiving_line` | pull + push `update` | action `receive` with an absolute `targetReceivedQty` (safe retries) |
 | `wms.asn` | pull + push `update` | action `close` (skips the `baseVersion` check; idempotent) |
+| `wms.task` | pull + push `update` | universal warehouse tasks of the `wms_ops` module (receiving, quality, picking, packing, dispatch, transfer); `payload.action`: `start` `complete` `report_exception` (operator) and `assign` `update` `cancel` `reopen` `approve` `reject` (manager). Needs the `wms_ops` module; see [`docs/wms-sync-contract.md`](docs/wms-sync-contract.md) §3.5 |
 | `wms.stock_op` | push `create` only | `kind`: `move` `adjust` `cycle_count` `receive`; `entityId` becomes the OM `referenceId` |
 
 These types are **commands**, not forms: every write goes through an Open Mercato command, and the client must not coalesce operations. Command errors are mapped to contract results (`409` state changes → `conflict` / `STATE_CONFLICT`, other `409` → `BUSINESS_RULE`, validation → `VALIDATION_ERROR`, unsupported operation → `UNSUPPORTED_OP`). `wms.view` is required to pull. For writes the **adapters check the feature of each action themselves** (OM 0.10 enforces features on its HTTP routes only, not inside commands): `assign`/`cancel` of a putaway task need `wms.manage_putaway`, `start` is also open to the assigned operator (`wms.adjust_inventory`), `complete` needs `wms.adjust_inventory`, receiving `wms.receive_inventory`, closing an ASN `wms.manage_asn`, stock operations `wms.adjust_inventory` / `wms.cycle_count` / `wms.receive_inventory`. A putaway task also exposes its result (`resultMovementId`, `completedAt`). The roles seeded by `wms` (`operator`, `supervisor`) get `mobile_sync.sync` from this module's `setup.ts`. Full wire contract: [`docs/wms-sync-contract.md`](docs/wms-sync-contract.md). The `wms` module has to be enabled in the app.
@@ -40,7 +41,7 @@ Without the tool: copy `src/modules/mobile_sync` into the app's `src/modules/`, 
 |---|---|---|
 | `mobile_sync.sync` | superadmin, admin, employee | both routes |
 
-Each entity type additionally needs its adapter's OM features: `customers.comment` reads with `customers.activities.view` and writes with `customers.activities.manage`; `customers.customer` reads with `customers.people.view` and `customers.companies.view`; every `wms.*` type needs `wms.view` (the commands check the rest). A missing write feature rejects that operation with `FORBIDDEN`; a missing read feature answers the pull with `403 FORBIDDEN`.
+Each entity type additionally needs its adapter's OM features: `customers.comment` reads with `customers.activities.view` and writes with `customers.activities.manage`; `customers.customer` reads with `customers.people.view` and `customers.companies.view`; every `wms.*` type needs `wms.view` (the commands check the rest), except `wms.task`, which is pulled with `wms_ops.execute` or `wms_ops.view` (adapter field `readAlternatives`: other feature sets that also allow reading) and whose actions are checked by the `wms_ops.tasks.*` commands. A missing write feature rejects that operation with `FORBIDDEN`; a missing read feature answers the pull with `403 FORBIDDEN`.
 
 ## Add an entity type
 
@@ -64,7 +65,9 @@ The core handles idempotency, id mapping, locking, version checks, cursors and d
 ```bash
 node test/live/mobile-sync-push-check.mjs http://localhost:3000
 node test/live/mobile-sync-pull-check.mjs http://localhost:3000
-node test/live/mobile-sync-wms-check.mjs http://localhost:3000   # 72 assertions; seeds its own MSYNC warehouse
+node test/live/mobile-sync-wms-check.mjs http://localhost:3000   # 89 assertions; seeds its own MSYNC warehouse
+node test/live/wms-tasks-check.mjs http://localhost:3000         # 178 assertions: every task type end to end (needs the wms_ops module), seeds MSYNC-TASKS
+node test/live/seed-sprint2-demo.mjs http://localhost:3000       # demo tasks of every flow for the phone (warehouse DEMO)
 ```
 
 ## Known limitations

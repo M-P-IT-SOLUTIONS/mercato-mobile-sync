@@ -48,6 +48,11 @@ export type WmsReadAdapterConfig<R extends BaseRow> = {
   where?: string
   /** SQL expression of the change time. Default: later of updated_at and deleted_at. */
   changedAt?: string
+  /**
+   * Per-request narrowing of the rows a caller may pull: an extra `and (...)` fragment (alias `r`) with its parameters, or null for all rows.
+   * Rows that fall out of the fragment are simply not returned; the adapter must keep the rows a user just lost visible when the client needs to drop them.
+   */
+  restrict?(ctx: PullContext): Promise<{ sql: string; params: unknown[] } | null>
   toFields(row: R): Record<string, unknown>
 }
 
@@ -84,7 +89,8 @@ export function readOnlyWmsAdapter<R extends BaseRow>(config: WmsReadAdapterConf
     delete: unsupported,
 
     async pullChanges(ctx: PullContext, after: PullPosition | null, limit: number): Promise<PullChange[]> {
-      const params: unknown[] = [ctx.scope.tenantId, ctx.scope.organizationId]
+      const restrict = config.restrict ? await config.restrict(ctx) : null
+      const params: unknown[] = [ctx.scope.tenantId, ctx.scope.organizationId, ...(restrict?.params ?? [])]
       let afterSql = ''
       if (after) {
         afterSql = ` and (${changedAt}, r.id) > (?::timestamptz, ?::uuid)`
@@ -94,7 +100,7 @@ export function readOnlyWmsAdapter<R extends BaseRow>(config: WmsReadAdapterConf
       const rows = (await ctx.em.execute(
         `select ${selectList}, ${tsSql(changedAt)} as ts
            from ${config.from}
-          where ${scopeWhere}${extra}${afterSql}
+          where ${scopeWhere}${extra}${restrict ? ` and (${restrict.sql})` : ''}${afterSql}
           order by ${changedAt}, r.id
           limit ?`,
         params,

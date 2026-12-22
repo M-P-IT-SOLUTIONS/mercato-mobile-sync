@@ -23,6 +23,10 @@ Rozszerzenie `sync-contract.md` (repozytorium `M-P-IT-SOLUTIONS/open-mercato-poc
 | `wms.stock_op` `move` / `adjust` | `wms.adjust_inventory` |
 | `wms.stock_op` `cycle_count` | `wms.cycle_count` |
 | `wms.stock_op` `receive` | `wms.receive_inventory` |
+| pull `wms.task` | `wms_ops.execute` **albo** `wms_ops.view` (adapter ma `readAlternatives`) |
+| `wms.task` `start` / `complete` / `report_exception` | `wms_ops.execute` (przypisany operator) albo `wms_ops.manage`; `complete` dodatkowo `wms.receive_inventory` (receiving, quality) lub `wms.adjust_inventory` (picking, packing, dispatch, transfer) |
+| `wms.task` `assign` / `update` / `cancel` / `reopen` | `wms_ops.manage` |
+| `wms.task` `approve` / `reject` | `wms_ops.approve` (`approve` dodatkowo cecha OM jak przy `complete`) |
 
 - Operacje niewspierane dla typu (np. `create` zadania odkładania, `update` albo `delete` na `wms.stock_op`) dają `rejected` z `UNSUPPORTED_OP`. Odpowiedź na push do typu tylko do odczytu to `READ_ONLY_ENTITY` (jak dotychczas).
 
@@ -103,6 +107,29 @@ Serwer uzupełnia `performedBy` (token), `referenceId` (= `entityId`), `referenc
 
 Rekord zwracany w `record` (i przechowywany w `mobile_sync_stock_ops`): `id` (= `entityId`), `version`/`updatedAt` (czas zapisu), `deletedAt: null`, `kind`, `movementIds` (lista UUID powstałych ruchów, może być pusta, np. inwentaryzacja bez różnicy), `varianceQty` (tylko `cycle_count`, może być `null`).
 
+### 3.5 `wms.task` (pull + push `update`): uniwersalne zadania magazynowe
+
+Zadania typów receiving, quality, picking, packing, dispatch i transfer z modułu `wms_ops` (tabela `wms_ops_tasks`; `putaway` zostaje w `wms.putaway_task`). Pełny model (statusy, plan `payload`, wynik `result`, zatwierdzenia, podpisy): [`wms-tasks-contract.md`](wms-tasks-contract.md). Wszystkie akcje to komendy OM `wms_ops.tasks.*`, te same, które woła panel web, więc reguły (kto co może, cztery oczy, atomowość skutków w magazynie) są zapisane w jednym miejscu: w komendach.
+
+**Pull**: kierownik (`wms_ops.manage`) dostaje wszystkie niepominięte zadania organizacji, operator tylko zadania przypisane do siebie (i jeszcze raz zadanie właśnie przekazane komuś innemu, z nowym `assignedTo`; `wms-tasks-contract.md` §11.7 d). Pola: `taskType`, `status` (`open` `in_progress` `awaiting_approval` `blocked` `done` `cancelled`), `priority` (mniejsza liczba = pilniejsze), `reference`, `warehouseId`, `assignedTo`, `sourceType`, `sourceId`, `sourceRef`, `parentTaskId`, `payload`, `result` (bez `strokes` podpisów: zostaje `role`, `name`, `signedAt`, `refused`), `exception`, `approval`, `performedBy`, `createdAt`, `startedAt`, `completedAt`. `result.effects[]` to zapisane skutki w OM (`effectKey`, `kind`, `movementId`), `result.effectsState` to `pending` / `applied` / `failed`. `version` = `updated_at`.
+
+**Push**: tylko `update` (`create` i `delete` dają `UNSUPPORTED_OP`), `payload.action`:
+
+| `action` | dodatkowe pola payloadu | `baseVersion` | uwagi |
+|---|---|---|---|
+| `start` | – | nie sprawdzany | `in_progress`; powtórka na zadaniu już rozpoczętym to sukces |
+| `complete` | `result` (kształt wg typu, kontrakt zadań §4) | nie sprawdzany | `done` albo `awaiting_approval` (rozbieżność); powtórne `complete` na `done` zwraca ten sam wynik bez nowych ruchów |
+| `report_exception` | `code`, `message?`, `lineKey?` | nie sprawdzany | `blocked` |
+| `assign` | `assignedTo` (albo `null`), `priority?` | sprawdzany | kierownik |
+| `update` | `priority?` i pola planu dozwolone dla typu | sprawdzany | kierownik |
+| `cancel`, `reopen` | `comment?` (`reopen`: `unassign?`) | sprawdzany | kierownik |
+| `approve` | `comment?`, `disposition?` | sprawdzany | zatwierdzający ≠ wykonawca |
+| `reject` | `comment` (wymagany) | sprawdzany | wraca do `in_progress` |
+
+Operator może wykonywać (`start`, `complete`, `report_exception`) tylko zadania przypisane do niego; cudze lub nieprzypisane dają `conflict` / `STATE_CONFLICT` (`task_not_assigned_to_you`). Błędy walidacji wyniku (zła linia, ilość ponad plan, zły SSCC, powtórzony SSCC, podpis poza zakresem) to `rejected` / `VALIDATION_ERROR` lub `BUSINESS_RULE` (`sscc_not_unique`, `insufficient_stock`, `four_eyes_required`); zadanie anulowane lub zmienione w czasie pracy offline to `conflict` / `STATE_CONFLICT` (`invalid_task_state`) z aktualnym `serverRecord`.
+
+Konsekwencje dla klienta: `complete` ze statusem `awaiting_approval` jest sukcesem (zadanie czeka na kierownika, skutków w magazynie jeszcze nie ma); po `reject` zadanie wraca do operatora z `approval.decision = rejected` i `approval.comment`; nowe zadania (follow-up: quality po receiving, packing po picking) pojawiają się w pull jako nieprzypisane.
+
 ## 4. Mapowanie błędów komend OM
 
 | Błąd OM | `status` / `error.code` | Reakcja klienta |
@@ -110,7 +137,7 @@ Rekord zwracany w `record` (i przechowywany w `mobile_sync_stock_ops`): `id` (= 
 | zod / `400`, `422` (np. `invalid_location`, `inactive_location`, `duplicate_serial`) | `rejected` / `VALIDATION_ERROR` (`details.body.error` = kod OM) | operacja `failed`, użytkownik poprawia lub odrzuca |
 | `403` | `rejected` / `FORBIDDEN` | `failed` |
 | `404` | `conflict` / `VERSION_CONFLICT`, `serverRecord: null` | konflikt |
-| `409` `invalid_putaway_state`, `invalid_receipt_state`, `putaway_complete_quantity_conflict` | `conflict` / `STATE_CONFLICT` + `serverRecord` (aktualny stan) | konflikt (zadanie przejął ktoś inny, linia już przyjęta, ASN zamknięty) |
+| `409` `invalid_putaway_state`, `invalid_receipt_state`, `putaway_complete_quantity_conflict`, `invalid_task_state`, `task_not_assigned_to_you` | `conflict` / `STATE_CONFLICT` + `serverRecord` (aktualny stan) | konflikt (zadanie przejął ktoś inny, linia już przyjęta, ASN zamknięty) |
 | `409` pozostałe (np. `insufficient_stock`, `asn_has_open_putaway`) | `rejected` / `BUSINESS_RULE` (`message` = kod OM) | `failed` |
 
 ## 5. Klient: zasady offline

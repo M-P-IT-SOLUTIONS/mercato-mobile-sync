@@ -40,12 +40,13 @@ export async function pull(
   entityType: string,
   cursor: string | null,
   limit: number,
+  authorize?: (features: string[]) => Promise<boolean>,
 ): Promise<PullResponse> {
   const adapter = getMobileSyncAdapter(entityType)
   if (!adapter) throw new PullError(400, 'UNKNOWN_ENTITY_TYPE', `Unknown entityType ${entityType}`)
   const after = decodeCursor(cursor)
 
-  const live = await adapter.pullChanges({ em, scope }, after, limit + 1)
+  const live = await adapter.pullChanges({ em, scope, authorize }, after, limit + 1)
 
   const params: unknown[] = [scope.tenantId, scope.organizationId, entityType]
   let afterSql = ''

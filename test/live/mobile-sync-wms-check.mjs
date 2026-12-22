@@ -140,7 +140,7 @@ const locs1 = await pull(admin, 'wms.location', { limit: '1' })
 check('limit=1 returns one location and hasMore', locs1.data.items.length === 1 && locs1.data.hasMore === true, locs1.data)
 const seen = new Set()
 let cursor
-for (let i = 0; i < 20; i++) {
+for (let i = 0; i < 500; i++) {
   const r = await pull(admin, 'wms.location', { limit: '1', ...(cursor ? { since: cursor } : {}) })
   for (const it of r.data.items) seen.add(it.id)
   cursor = r.data.nextCursor
